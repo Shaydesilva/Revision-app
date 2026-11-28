@@ -152,7 +152,7 @@ Return JSON only.`,
         produced:ev.patterns_used?.some(p=>p===w.pt)||false,
         created_at:now
       })).filter(r=>r.scaffold_id)
-      if(rows.length)await sb.from('ng_scaffold_events').insert(rows).catch(e=>console.log('Events:',e.message))
+      if(rows.length)await sb.from('ng_scaffold_events').insert(rows).then(({error})=>{if(error)console.log('Events:',error.message)},e=>console.log('Events:',e&&e.message))
 
       // Run acquisition check via ng-session-end (events already inserted)
       if(rows.length){

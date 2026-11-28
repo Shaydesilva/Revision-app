@@ -81,6 +81,26 @@ as `stages[].kind`: chunk/verb-form/connector/time-word/person-form/slot-phrase/
 Hybrid machinery deleted (`ng-self-extend` KEPT — live ladder extension). Monta grading:
 `ng-write-eval mode:'monta'` (no target; missing brick caps q3).
 
+**Offline (flight-proof) layer** — all inside `ngFetch` in `App.jsx` ("OFFLINE LAYER"):
+- *Outbox*: `ng-session-end` / `ng-memory know` / `ng-priority-boost` writes that can't
+  reach the server persist in `localStorage.carioca_outbox` and replay on reconnect.
+  Events carry a client `at` stamp; `ng-session-end` uses it as `created_at` and has a
+  REPLAY GUARD (a fully-already-ledgered stamped batch is ignored).
+- *Read cache*: last good answer per read (`cc:*` keys) answers when unreachable.
+- *Offline pack*: `ng-frontier {deck:'session'}` saved per language
+  (`carioca_pack:<lang>`), refreshed on entry / every 5 min / after each set — never
+  while the outbox holds reps. `composeOfflineDeck()` builds sets on-device, rotating
+  via the `carioca_seen:<lang>` ledger. Voice for the pack is pre-warmed into the
+  `carioca-tts-v1` Cache (50 phrases per refresh); fallback is the phone's pt-BR voice.
+- *Truth about the network*: `NET.down` is learned from real request failures + a ping
+  (`navigator.onLine` lies on plane wifi). `isOnline` in App = `netOK()`.
+- *Service worker v6*: install pre-caches index.html + every `/assets` file it names;
+  navigations are network-first with a 3.5s deadline; API failures are an honest 503.
+- supabase-js builders have NO `.catch` — `await sb.from(..).update(..).catch()` throws.
+  Use `.then(ok,err)`. (This was 500-ing every batch containing an "I don't know".)
+- E2E harness pattern: mock functions server + Playwright, `ctx.setOffline(true)` and a
+  "hang" mode for dead wifi; assert outbox count == server-received count after reconnect.
+
 ## 2 · Verification discipline (non-negotiable)
 
 - Build: `npm run build > log 2>&1; echo $?` — NEVER pipe-then-`$?` (that reads the

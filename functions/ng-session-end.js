@@ -3,6 +3,14 @@ const LANG=require('./lang.cjs')
 // Runs after every study/phrase/luna session
 // Logs scaffold events, checks acquisition, updates profile
 
+// Client-stamped rep time, accepted only if sane (not future, not older than 30d).
+function eventTime(at,nowISO){
+  if(!at)return nowISO
+  const t=new Date(at).getTime(),n=new Date(nowISO).getTime()
+  if(!Number.isFinite(t)||t>n+60000||t<n-30*86400000)return nowISO
+  return new Date(Math.min(t,n)).toISOString()
+}
+
 exports.handler=async(event)=>{
   if(event.httpMethod!=='POST')return{statusCode:405}
   try{
@@ -32,9 +40,38 @@ async function brainLog(sb,proc,thought,data=null,importance=1){
 
     const now=new Date().toISOString()
 
+    // ── REPLAY GUARD ──────────────────────────────────────────────────
+    // The phone's outbox re-sends a batch when it never heard our answer (signal
+    // died mid-request). If every client-stamped rep in this batch is already in
+    // the ledger, it was processed — applying it again would double-count the
+    // memory engine. Fails open: any doubt → process normally.
+    try{
+      const stamped=events.filter(e=>e&&e.scaffold_id&&e.stage&&e.at&&eventTime(e.at,now)!==now)
+      if(!transcript.length&&stamped.length&&stamped.length===events.length){
+        const times=[...new Set(stamped.map(e=>eventTime(e.at,now)))]
+        const{data:have,error:haveErr}=await sb.from('ng_scaffold_events')
+          .select('scaffold_id,stage,created_at').eq('user_id',UID).in('created_at',times)
+        if(!haveErr&&Array.isArray(have)){
+          const seen=new Set(have.map(h=>h.scaffold_id+'|'+Number(h.stage)+'|'+new Date(h.created_at).getTime()))
+          if(stamped.every(e=>seen.has(e.scaffold_id+'|'+Number(e.stage)+'|'+new Date(eventTime(e.at,now)).getTime()))){
+            console.log('ng-session-end: replayed batch ignored (',events.length,'events already in ledger )')
+            return{statusCode:200,headers:{'Content-Type':'application/json'},body:JSON.stringify({ok:true,duplicate:true,events_inserted:0,memory:[]})}
+          }
+        }
+      }
+    }catch(e){console.log('replay guard skipped:',e&&e.message)}
+
     // ── Load profile ──────────────────────────────────────────────────
-    const{data:profile}=await sb
+    const{data:profile,error:profileReadErr}=await sb
       .from('ng_learner_profile').select('*').eq('user_id',UID).single()
+    // A FAILED profile read must stop here, before anything is written: carrying
+    // on with profile=null would overwrite 'controlled' and session history with
+    // only this batch. (PGRST116 = genuinely no profile row yet — that's fine.)
+    // The client keeps the batch in its outbox and retries on {error:'retry'}.
+    if(profileReadErr&&!profile&&profileReadErr.code!=='PGRST116'&&!/0 rows|no rows|multiple \(or no\) rows/i.test(profileReadErr.message||'')){
+      console.log('ng-session-end: profile read failed, asking client to retry:',profileReadErr.message)
+      return{statusCode:503,headers:{'Content-Type':'application/json'},body:JSON.stringify({error:'retry'})}
+    }
 
     // ── For Luna sessions — analyse transcript ────────────────────────
     let analysedEvents=[...events]
@@ -101,7 +138,8 @@ Return JSON only.`},
         mode:ev.mode||mode, // use per-event mode if provided (e.g. 'write' vs 'flashcard')
         quality:Number(ev.quality)||3,
         produced:Boolean(ev.produced),
-        created_at:now
+        // Reps done offline arrive later with the moment they really happened.
+        created_at:eventTime(ev.at,now)
       }))
 
     // Feed memory engine — direct writes, no internal HTTP
@@ -213,7 +251,7 @@ Return JSON only.`},
       await sb.from('ng_learner_profile').update({
         struggle_patterns:{by_scaffold:byScaffold,total:(existingStruggles.total||0)+dontKnowEvents.length},
         priority_boosts:currentBoosts
-      }).eq('user_id',UID).catch(e=>console.log('Struggle update:',e.message))
+      }).eq('user_id',UID).then(({error})=>{if(error)console.log('Struggle update:',error.message)},e=>console.log('Struggle update:',e&&e.message)) // builders have no .catch — .then(ok,err) only
     }
 
     // ── Handle review outcomes ────────────────────────────────────────
@@ -289,7 +327,7 @@ Return JSON only.`},
       if(totalControlled===1)milestones.push({user_id:UID,milestone_type:'first_stage_acquired',milestone_data:{stage:newlyAcquired[0]},seen:false})
       if(totalControlled===10)milestones.push({user_id:UID,milestone_type:'ten_stages_controlled',milestone_data:{count:10},seen:false})
       if(totalControlled===25)milestones.push({user_id:UID,milestone_type:'twenty_five_stages',milestone_data:{count:25},seen:false})
-      if(milestones.length)await sb.from('ng_milestones').insert(milestones).catch(()=>{})
+      if(milestones.length)await sb.from('ng_milestones').insert(milestones).then(()=>{},()=>{})
     }
 
     // ── Self-extend for final stage acquisitions ──────────────────────

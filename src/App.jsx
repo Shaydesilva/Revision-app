@@ -240,7 +240,7 @@ function VoiceMode({cards=[],onRateMultiple=()=>{},onAddCard=()=>{},isOnline,ngM
     const handleVisibility=()=>{
       if(document.hidden&&dcRef.current?.readyState==='open'){
         console.log('VoiceMode: tab hidden, ending session')
-        hangup()
+        try{endSession()}catch(_){}
       }
     }
     document.addEventListener('visibilitychange',handleVisibility)
@@ -968,11 +968,7 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
   }
   useEffect(()=>()=>{
     if(bufRef.current.length){
-      try{
-        fetch('/.netlify/functions/ng-session-end',{method:'POST',keepalive:true,
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({lang:ACTIVE_LANG||'pt-rio',mode:'flashcard',events:bufRef.current.splice(0,bufRef.current.length),duration_seconds:30})})
-      }catch(_){}
+      ngFetch('ng-session-end',{mode:'flashcard',events:bufRef.current.splice(0,bufRef.current.length),duration_seconds:30},{keepalive:true}).catch(()=>{})
     }
   },[])
   const[activeDeck,setActiveDeck]=useState(null)
@@ -1003,8 +999,7 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
       // Check cache first — should already be there from pre-generation
       let audioData=audioCache.current[text]
       if(!audioData){
-        const data=await ngFetch('ng-tts',{text,voice:'echo'})
-        audioData=data.audio
+        audioData=await ttsGet(text)
         if(audioData)audioCache.current[text]=audioData
       }
       if(audioData){
@@ -1012,14 +1007,13 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
         audio.onended=()=>setCardPlaying(false)
         audio.onerror=()=>setCardPlaying(false)
         setCardAudio(audio)
-        audio.play()
-      }else setCardPlaying(false)
+        audio.play().catch(()=>{setCardPlaying(false);speakLocal(text)})
+      }else{speakLocal(text);setCardPlaying(false)}
     }catch{setCardPlaying(false)}
   }
 
   useEffect(()=>{
     // Load picker metadata only — session starts when a deck is chosen
-    if(!isOnline)return
     ngFetch('ng-frontier').then(d=>{
       setAllCats(d.all_categories||[])
       setDueCount(d.review_count||0)
@@ -1051,8 +1045,6 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
     try{
       const data=await ngFetch('ng-frontier',deck&&deck!=='focus'&&deck!=='due'?{deck,category,unit_id:unitId,scope}:{})
       if(data.error)throw new Error(data.error)
-      ngFetch('ng-today',{action:'get'}).then(t=>{if(t?.coach_note)setCoachNote(t.coach_note)}).catch(()=>{})
-    ngFetch('ng-suggest',{action:'list'}).then(d=>setPendCount((d.suggestions||[]).length)).catch(()=>{})
       const reviewCards=(data.review||[]).map(r=>({...r,isReview:true}))
       // due = reviews only · decks = pure deck · focus/default = frontier+reviews
       const allCards=deck==='due'?reviewCards
@@ -1064,12 +1056,20 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
         const texts=[...new Set(allCards.map(c=>c.pt).filter(Boolean))]
         Promise.all(texts.slice(0,12).map(async text=>{
           try{
-            const r=await ngFetch('ng-tts',{text,voice:'echo'})
-            if(r.audio)audioCache.current[text]=r.audio
+            const au=await ttsGet(text)
+            if(au)audioCache.current[text]=au
           }catch{}
         })).catch(()=>{})
       }
-    }catch(e){console.warn('Frontier load failed:',e)}
+    }catch(e){
+      console.warn('Frontier load failed:',e)
+      // Offline and this deck was never saved: serve from the on-device pack.
+      const off=composeOfflineDeck()
+      if(off){
+        const due=off.frontier.filter(x=>x.isReview)
+        setFrontier(deck==='due'&&due.length?due:off.frontier)
+      }
+    }
     setLoading(false)
   }
 
@@ -1135,10 +1135,9 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
         revealed:true
       })
       if(isOnline)ngFetch('ng-priority-boost',{scaffold_id:card.scaffold_id,boost_type:'failure'}).catch(()=>{})
-      if(isOnline){
-        bufRef.current.push({scaffold_id:card.scaffold_id,stage:card.stage,quality:1,produced:false,mode:'write',isReview:card.isReview||false})
-        if(bufRef.current.length>=5)flushStudy()
-      }
+      noteSeen(card,1)
+      bufRef.current.push({scaffold_id:card.scaffold_id,stage:card.stage,quality:1,produced:false,mode:'write',isReview:card.isReview||false,at:new Date().toISOString()})
+      if(bufRef.current.length>=5)flushStudy()
     }
   }
 
@@ -1161,11 +1160,11 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
     }
 
     // Buffer, don't fire — the engine gets everything, the session stays quiet.
-    if(isOnline){
-      bufRef.current.push(event)
-      setSummary(s=>({...s,events:newEvents.length}))
-      if(bufRef.current.length>=5)flushStudy()
-    }
+    // Always buffered — offline the flush lands in the on-device outbox.
+    noteSeen(card,quality)
+    bufRef.current.push({...event,at:new Date().toISOString()})
+    setSummary(s=>({...s,events:newEvents.length}))
+    if(bufRef.current.length>=5)flushStudy()
 
     if(idx>=frontier.length-1){
       flushStudy();setDone(true);SFX.complete()
@@ -2551,7 +2550,8 @@ const SFX=(()=>{
 // session starts in motion instead of a spinner. 3-minute freshness window.
 let GUIDED_PREFETCH=null
 const prefetchGuided=(onReady)=>{
-  ngFetch('ng-frontier',{deck:'guided'})
+  if(!netOK())return
+  ngFetch('ng-frontier',{deck:'guided'},{noFallback:true,timeout:15000})
     .then(d=>{if(d&&Array.isArray(d.frontier)){GUIDED_PREFETCH={data:d,ts:Date.now()};onReady&&onReady(d)}})
     .catch(()=>{})
 }
@@ -2578,12 +2578,328 @@ const plantPaisa=async()=>{
   }
 }
 
-const ngFetch=async(fn,body={})=>{
-  const r=await fetch(`/.netlify/functions/${fn}`,{
-    method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({lang:ACTIVE_LANG||'pt-rio',...body})
-  })
-  return r.json()
+// ═══ OFFLINE LAYER ═══════════════════════════════════════════════════
+// The app must survive a flight. Three guarantees, all inside ngFetch so no
+// screen can forget them:
+//  1. WRITES NEVER VANISH — a rep that can't reach the server goes to a
+//     persistent outbox on this phone and is replayed when the network is back.
+//  2. READS FALL BACK — the last good answer for each read is kept on the phone.
+//  3. THE SESSION DECK IS LOCAL — an "offline pack" (the big session deck) is
+//     refreshed whenever we're online, and sets are composed from it on-device.
+// navigator.onLine lies on plane/hotel wifi, so real reachability (NET.down) is
+// learned from actual request failures and repaired by a ping.
+const LS={
+  get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(_){return d}},
+  set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(_){return false}},
+  del(k){try{localStorage.removeItem(k)}catch(_){}}
+}
+const NET={down:false,pinging:false}
+const emit=n=>{try{window.dispatchEvent(new Event(n))}catch(_){}}
+const setNetDown=v=>{if(NET.down===v)return;NET.down=v;emit('carioca-net');if(!v)setTimeout(()=>{flushOutbox()},50)}
+const netOK=()=>(typeof navigator==='undefined'||navigator.onLine!==false)&&!NET.down
+const curLang=()=>ACTIVE_LANG||'pt-rio'
+
+class OfflineError extends Error{constructor(){super('offline');this.offline=true}}
+// One raw POST. Throws OfflineError when the server could not be REACHED
+// (network failure, timeout, or the service worker's offline marker).
+const rawPost=async(fn,payload,{timeout=45000,keepalive=false,quiet=false}={})=>{
+  let ac=null,tm=null,timedOut=false
+  try{ac=new AbortController();tm=setTimeout(()=>{timedOut=true;ac.abort()},timeout)}catch(_){}
+  let r
+  try{
+    r=await fetch(`/.netlify/functions/${fn}`,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload),keepalive,signal:ac?ac.signal:undefined
+    })
+  }catch(_){
+    if(tm)clearTimeout(tm)
+    // A long timeout alone isn't proof of no network (slow AI call) — ask the ping.
+    if(timedOut&&timeout>12000&&!quiet)pingNet();else setNetDown(true)
+    throw new OfflineError()
+  }
+  if(tm)clearTimeout(tm)
+  if(r.status===503&&r.headers.get('X-Carioca-Offline')){setNetDown(true);throw new OfflineError()}
+  const j=await r.json()
+  if(j&&j.error==='offline'&&Object.keys(j).length===1){setNetDown(true);throw new OfflineError()} // older service worker's marker
+  setNetDown(false)
+  return j
+}
+const pingNet=async()=>{
+  if(NET.pinging)return
+  NET.pinging=true
+  try{await rawPost('ng-setup',{lang:curLang(),action:'status'},{timeout:6000,quiet:true})}catch(_){}
+  NET.pinging=false
+}
+
+// ── Outbox: writes that must land eventually ──────────────────────────
+const OUTBOX_KEY='carioca_outbox',DEAD_KEY='carioca_outbox_dead'
+const QUEUEABLE=(fn,b)=>fn==='ng-session-end'
+  ||(fn==='ng-memory'&&b.action==='know')
+  ||fn==='ng-priority-boost'
+  ||(fn==='ng-today'&&(b.action==='mission_done'||b.action==='mission_dismiss'))
+const outboxAll=()=>{const o=LS.get(OUTBOX_KEY,[]);return Array.isArray(o)?o:[]}
+const outboxReps=()=>outboxAll().reduce((n,x)=>n+(Array.isArray(x.body?.events)?x.body.events.length:1),0)
+let OUTBOX_MEM=[] // last-resort holder if storage itself refuses the write
+const enqueue=(fn,payload)=>{
+  const mk=p=>({id:Date.now().toString(36)+Math.random().toString(36).slice(2,8),fn,body:p,ts:Date.now(),tries:0})
+  const add=[]
+  // Small batches: the server walks events one by one and Netlify kills slow calls.
+  if(fn==='ng-session-end'&&Array.isArray(payload.events)&&payload.events.length>6){
+    for(let i=0;i<payload.events.length;i+=6){
+      const ev=payload.events.slice(i,i+6)
+      add.push(mk({...payload,events:ev,duration_seconds:Math.max(5,Math.round((payload.duration_seconds||0)*ev.length/payload.events.length))}))
+    }
+  }else add.push(mk(payload))
+  if(!LS.set(OUTBOX_KEY,[...outboxAll(),...add]))OUTBOX_MEM.push(...add)
+  emit('carioca-outbox')
+}
+let FLUSHING=false
+const flushOutbox=async()=>{
+  if(FLUSHING)return
+  if(OUTBOX_MEM.length){if(LS.set(OUTBOX_KEY,[...outboxAll(),...OUTBOX_MEM]))OUTBOX_MEM=[]}
+  if(!outboxAll().length)return
+  FLUSHING=true;emit('carioca-outbox')
+  let sent=0
+  try{
+    for(;;){
+      const item=outboxAll()[0]
+      if(!item)break
+      let ok=false
+      try{
+        const j=await rawPost(item.fn,item.body,{timeout:28000,quiet:true})
+        if(j&&j.error==='retry')break // server said "not now, nothing written" — keep it, try later
+        ok=true
+      }
+      catch(e){
+        if(e&&e.offline)break // still no network — keep everything, try later
+        // Reached the server but it answered garbage: retry a few times, then
+        // park the item (never delete evidence) so it can't block the line.
+        const all=outboxAll();const cur=all[0]
+        if(cur&&cur.id===item.id){
+          cur.tries=(cur.tries||0)+1
+          if(cur.tries>=4){all.shift();LS.set(DEAD_KEY,[...LS.get(DEAD_KEY,[]),cur].slice(-200))}
+          LS.set(OUTBOX_KEY,all)
+          if(cur.tries<4)break
+        }
+        continue
+      }
+      if(ok){LS.set(OUTBOX_KEY,outboxAll().filter(x=>x.id!==item.id));sent++;emit('carioca-outbox')}
+    }
+  }finally{FLUSHING=false;emit('carioca-outbox')}
+  // Everything landed: the server now knows what the phone knew — refresh the pack.
+  if(sent&&!outboxAll().length)refreshPack(true)
+}
+
+// ── Read cache: last good answer per read, per language ───────────────
+const CACHEABLE=(fn,b)=>fn==='ng-frontier'
+  ||(fn==='ng-today'&&b.action==='get')
+  ||(fn==='ng-path'&&b.action==='get')
+  ||(fn==='ng-setup'&&b.action==='status')
+  ||(fn==='ng-memory'&&b.action==='state')
+  ||(fn==='ng-graph'&&b.action==='full')
+  ||(fn==='ng-suggest'&&b.action==='list')
+const cacheKey=(fn,payload)=>{
+  const keys=Object.keys(payload).filter(k=>payload[k]!==undefined&&payload[k]!==null).sort()
+  return'cc:'+fn+':'+keys.map(k=>k+'='+JSON.stringify(payload[k])).join('&')
+}
+const cachePut=(key,d)=>{
+  try{
+    const s=JSON.stringify({t:Date.now(),d})
+    if(s.length>700000)return
+    try{localStorage.setItem(key,s)}catch(_){
+      // Storage full: drop the read cache (never the outbox or the pack) and retry once.
+      for(const k of Object.keys(localStorage))if(k.startsWith('cc:'))localStorage.removeItem(k)
+      try{localStorage.setItem(key,s)}catch(__){}
+    }
+  }catch(_){}
+}
+const cacheGet=key=>{const c=LS.get(key,null);return c&&c.d?{...c.d,_cached:true,_cachedAt:c.t}:null}
+
+// Typed answers graded on the phone when the AI grader can't be reached:
+// strict string comparison against the target — honest, never generous.
+const localEval=(target,answer)=>{
+  const strip=x=>(x||'').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu,' ').replace(/\s+/g,' ').trim()
+  const bare=x=>strip(x).normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+  const a=strip(answer),t=strip(target)
+  const base={carioca_correction:target,_local:true,correct:false}
+  if(!a)return{...base,quality:1,feedback:'Offline check: nothing typed.'}
+  if(a===t)return{...base,correct:true,quality:4,feedback:'Offline check: exact match.'}
+  const A=bare(answer),T=bare(target)
+  if(A===T)return{...base,correct:true,quality:4,feedback:'Offline check: right words — mind the accents.'}
+  const m=A.length,n=T.length
+  let prev=Array.from({length:n+1},(_,j)=>j)
+  for(let i=1;i<=m;i++){const cur=[i];for(let j=1;j<=n;j++)cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(A[i-1]===T[j-1]?0:1));prev=cur}
+  const d=prev[n]
+  if(d<=Math.max(1,Math.round(n*0.12)))return{...base,quality:3,feedback:'Offline check: very close — compare with the target.'}
+  return{...base,quality:2,feedback:'Offline check: not a match. The AI grader needs a connection to judge other valid phrasings.'}
+}
+const ngFetch=async(fn,body={},opts={})=>{
+  const payload={lang:curLang(),...body}
+  const queueable=QUEUEABLE(fn,payload)
+  const cacheable=CACHEABLE(fn,payload)
+  const fallback=cacheable&&!opts.noFallback // guided deck: stale copy must never masquerade as today's set
+  const key=cacheable?cacheKey(fn,payload):null
+  if(!netOK()){
+    if(queueable){enqueue(fn,payload);return{ok:true,queued:true}}
+    if(fallback){const c=cacheGet(key);if(c)return c}
+    if(fn==='ng-write-eval'&&payload.target_pt)return localEval(payload.target_pt,payload.user_answer)
+    if(typeof navigator!=='undefined'&&navigator.onLine===false)throw new OfflineError()
+    // "down" but the radio is on — one short real attempt (also repairs NET.down).
+    opts={...opts,timeout:Math.min(opts.timeout||6000,6000)}
+  }
+  try{
+    const hasCache=fallback&&!!LS.get(key,null)
+    const j=await rawPost(fn,payload,{timeout:opts.timeout||(hasCache?9000:45000),keepalive:!!opts.keepalive})
+    if(cacheable&&j&&!j.error)cachePut(key,j)
+    // Server reached but couldn't safely process (it wrote nothing): hold the batch.
+    if(queueable&&j&&j.error==='retry'){enqueue(fn,payload);return{ok:true,queued:true}}
+    return j
+  }catch(e){
+    if(e&&e.offline){
+      if(queueable){enqueue(fn,payload);return{ok:true,queued:true}}
+      if(fallback){const c=cacheGet(key);if(c)return c}
+      if(fn==='ng-write-eval'&&payload.target_pt)return localEval(payload.target_pt,payload.user_answer)
+    }
+    throw e
+  }
+}
+
+// ── Offline pack: the on-device session deck ──────────────────────────
+const packKey=()=>'carioca_pack:'+curLang()
+const seenKey=()=>'carioca_seen:'+curLang()
+const getPack=()=>{const p=LS.get(packKey(),null);return p&&Array.isArray(p.items)&&p.items.length?p:null}
+let PACK_BUSY=false
+const refreshPack=async(force)=>{
+  if(PACK_BUSY||!netOK())return
+  // Never refresh over unsynced reps: the server doesn't know them yet, and the
+  // on-device "seen" ledger is what keeps offline sets from repeating.
+  if(outboxAll().length)return
+  const cur=LS.get(packKey(),null)
+  if(!force&&cur&&Date.now()-(cur.t||0)<4*60000)return
+  PACK_BUSY=true
+  const lang=curLang()
+  try{
+    const d=await rawPost('ng-frontier',{lang,deck:'session'},{timeout:25000,quiet:true})
+    if(d&&Array.isArray(d.frontier)&&d.frontier.length&&!outboxAll().length){
+      const items=d.frontier.filter(x=>x&&x.scaffold_id&&x.pt).map(x=>({
+        scaffold_id:x.scaffold_id,stage:x.stage,pt:x.pt,en:x.en||'',base:x.base,context:x.context,category:x.category,
+        source:x.source,phase:x.phase,isReview:!!x.isReview,practice_count:x.practice_count||0,rung:Number.isInteger(x.rung)?x.rung:undefined}))
+      if(LS.set('carioca_pack:'+lang,{t:Date.now(),items,atom_weights:d.atom_weights||{}})){
+        LS.del('carioca_seen:'+lang)
+        emit('carioca-outbox')
+        warmAudio(items)
+      }
+    }
+  }catch(_){}
+  PACK_BUSY=false
+}
+// Every rep (online or not) is noted on the phone so offline sets rotate.
+const noteSeen=(item,quality)=>{
+  if(!item||!item.scaffold_id)return
+  const seen=LS.get(seenKey(),{})
+  const k=item.scaffold_id+'|'+item.stage
+  const p=seen[k]||{n:0}
+  seen[k]={n:p.n+1,q:quality,t:Date.now()}
+  LS.set(seenKey(),seen)
+}
+const composeOfflineDeck=()=>{
+  const pack=getPack()
+  if(!pack)return null
+  const seen=LS.get(seenKey(),{})
+  const kk=x=>x.scaffold_id+'|'+x.stage
+  const st=x=>seen[kk(x)]
+  const used=new Set(),q=[]
+  const take=(arr,max,map)=>{let n=0;for(const x of arr){if(q.length>=16||n>=max)break;if(used.has(kk(x)))continue;used.add(kk(x));q.push(map?map(x):x);n++}}
+  // 1. due reviews this phone hasn't served yet  2. misses made on this phone
+  // 3. bricks in progress  4. a valve of brand-new ones — same shape as the online set.
+  take(pack.items.filter(x=>x.isReview&&!st(x)),10)
+  take(pack.items.filter(x=>st(x)&&st(x).q<=2).sort((a,b)=>st(a).t-st(b).t),4,
+    x=>({...x,isReview:false,practice_count:(x.practice_count||0)+st(x).n,rung:Math.max(0,(x.rung||1)-1)}))
+  take(pack.items.filter(x=>!x.isReview&&!st(x)&&(x.practice_count||0)>0),8)
+  take(pack.items.filter(x=>!x.isReview&&!st(x)&&!(x.practice_count>0)),6,x=>({...x,isNew:true}))
+  take(pack.items.filter(x=>!x.isReview&&!st(x)),16)
+  // Pack exhausted: rehearse what was met longest ago, one rung up if it went well.
+  take(pack.items.filter(x=>st(x)).sort((a,b)=>st(a).t-st(b).t),16,
+    x=>({...x,isReview:false,practice_count:(x.practice_count||0)+st(x).n,rung:Math.min(3,(x.rung||0)+(st(x).q>=4?1:0))}))
+  if(!q.length)return null
+  const dial=(LS.get(cacheKey('ng-frontier',{lang:curLang(),deck:'guided'}),null)||{}).d?.guide_dial||{}
+  return{frontier:q,atom_weights:pack.atom_weights||{},guide_dial:dial,_offline:true,
+    why:'Offline set — built on this phone. Every rep is saved here and syncs when you’re back online.'}
+}
+
+// ── Voice ─────────────────────────────────────────────────────────────
+// One voice everywhere (radio's "echo"). Audio already heard — or pre-warmed for
+// the offline pack — is kept on the phone; with no network and no saved audio
+// the phone's own pt-BR voice speaks instead of silence.
+const TTS_MEM={}
+const TTS_CACHE='carioca-tts-v1'
+const ttsUrl=text=>'/__tts/'+curLang()+'/'+encodeURIComponent(text)
+const ttsLoad=async text=>{
+  if(TTS_MEM[text])return TTS_MEM[text]
+  try{
+    if(typeof caches!=='undefined'){
+      const c=await caches.open(TTS_CACHE);const r=await c.match(ttsUrl(text))
+      if(r){const b=await r.text();if(b){TTS_MEM[text]=b;return b}}
+    }
+  }catch(_){}
+  return null
+}
+const ttsSave=async(text,b64)=>{
+  TTS_MEM[text]=b64
+  try{if(typeof caches!=='undefined'){const c=await caches.open(TTS_CACHE);await c.put(ttsUrl(text),new Response(b64,{headers:{'Content-Type':'text/plain'}}))}}catch(_){}
+}
+// Returns base64 mp3 or null. Never throws.
+const ttsGet=async(text,voice='echo')=>{
+  if(!text)return null
+  const hit=voice==='echo'?await ttsLoad(text):null
+  if(hit)return hit
+  if(!netOK())return null
+  try{
+    const r=await rawPost('ng-tts',{lang:curLang(),text,voice},{timeout:9000})
+    if(r&&r.audio){if(voice==='echo')ttsSave(text,r.audio);return r.audio}
+  }catch(_){}
+  return null
+}
+const speakLocal=text=>{
+  try{
+    if(typeof speechSynthesis==='undefined')return
+    const want=curLang()==='es-med'?'es':'pt'
+    const u=new SpeechSynthesisUtterance(text)
+    u.lang=want==='es'?'es-MX':'pt-BR';u.rate=0.92
+    const vs=speechSynthesis.getVoices()||[]
+    const v=vs.find(v=>new RegExp('^'+(want==='es'?'es[-_](MX|US|CO|419)':'pt[-_]BR'),'i').test(v.lang))||vs.find(v=>(v.lang||'').toLowerCase().startsWith(want))
+    if(v)u.voice=v
+    speechSynthesis.cancel();speechSynthesis.speak(u)
+  }catch(_){}
+}
+let SPEAK_SEQ=0,SPEAK_EL=null
+const speak=async text=>{
+  if(!text)return
+  const my=++SPEAK_SEQ
+  const b64=await ttsGet(text)
+  if(my!==SPEAK_SEQ)return // a newer card asked to speak — don't talk over it
+  if(!b64){speakLocal(text);return}
+  try{
+    if(SPEAK_EL){try{SPEAK_EL.pause()}catch(_){}}
+    const a=new Audio('data:audio/mp3;base64,'+b64);SPEAK_EL=a
+    const p=a.play();if(p&&p.catch)p.catch(()=>{})
+  }catch(_){speakLocal(text)}
+}
+// Pre-warm the voice for the offline pack: a bounded, one-time-per-phrase
+// background job (3 at a time, 50 phrases per refresh) so the flight has sound.
+let WARMING=false
+const warmAudio=async items=>{
+  if(WARMING||typeof caches==='undefined')return
+  WARMING=true
+  try{
+    const texts=[...new Set(items.map(x=>x.pt).filter(t=>t&&t.length<=120))]
+    const todo=[]
+    for(const t of texts){if(todo.length>=50)break;if(!(await ttsLoad(t)))todo.push(t)}
+    let i=0
+    const worker=async()=>{while(i<todo.length&&netOK()){const t=todo[i++];await ttsGet(t)}}
+    await Promise.all([worker(),worker(),worker()])
+  }catch(_){}
+  WARMING=false
 }
 
 // ── NGHome ────────────────────────────────────────────────────────
@@ -2830,7 +3146,6 @@ function NGLearn({isOnline,onBack,startUnit,startAula}){
   const startPoll=()=>{if(!pollRef.current)pollRef.current=setInterval(load,8000)}
 
   const load=async()=>{
-    if(!isOnline){setStatus('error');setErrMsg('Needs connection');return}
     try{
       const d=await ngFetch('ng-path',{action:'get'})
       if(d?.error){setStatus('error');setErrMsg(d.error);stopPoll();return}
@@ -3015,14 +3330,13 @@ function NGToday({isOnline,onBack,goTo}){
   const[generating,setGenerating]=useState(false)
 
   const load=()=>{
-    if(!isOnline){setLoading(false);return}
     setLoading(true);setErr(null)
     ngFetch('ng-today',{action:'get'})
       .then(d=>{
         if(d?.error)setErr('ng-today returned an error: '+d.error)
         setData(d);setLoading(false)
       })
-      .catch(e=>{setErr('Could not reach ng-today — is ng-today.js uploaded to functions/? ('+(e?.message||'fetch failed')+')');setLoading(false)})
+      .catch(e=>{setErr(e?.offline?'You’re offline and today’s plan was never saved to this phone.':'Could not reach ng-today — is ng-today.js uploaded to functions/? ('+(e?.message||'fetch failed')+')');setLoading(false)})
   }
   useEffect(load,[isOnline])
 
@@ -3959,12 +4273,9 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
   useEffect(()=>()=>{
     if(tickRef.current)clearInterval(tickRef.current)
     // Leaving mid-set: the buffered reps still land (keepalive survives unmount).
+    // Offline, they go to the on-device outbox instead.
     if(bufRef.current.length){
-      try{
-        fetch('/.netlify/functions/ng-session-end',{method:'POST',keepalive:true,
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({lang:ACTIVE_LANG||'pt-rio',mode:'daily',events:bufRef.current.splice(0,bufRef.current.length),duration_seconds:Math.max(10,bufSecsRef.current)})})
-      }catch(_){}
+      ngFetch('ng-session-end',{mode:'daily',events:bufRef.current.splice(0,bufRef.current.length),duration_seconds:Math.max(10,bufSecsRef.current)},{keepalive:true}).catch(()=>{})
     }
   },[])
 
@@ -3993,15 +4304,23 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
   const refetchingRef=useRef(false)
   const start=async(unitId)=>{
     setStage('load')
+    setSpeed(null) // a finished lightning round must not leak into the next set
     try{
       // GUIDED DECK (Calçadão): one fetch — keep floor + new valve + room, with
       // the why-line. Unit/grammar seeds keep their dedicated decks.
-      const prefetched=(!unitId&&!seedDeck)?takeGuidedPrefetch():null
-      const def=prefetched||await(
+      const isGuided=!unitId&&!seedDeck
+      const prefetched=isGuided?takeGuidedPrefetch():null
+      let def=prefetched
+      // OFFLINE: the set is composed on this phone from the saved pack — no
+      // spinner waiting on a network that isn't there.
+      if(!def&&isGuided&&!netOK())def=composeOfflineDeck()
+      if(!def)def=await(
         unitId?ngFetch('ng-frontier',{deck:'unit',unit_id:unitId})
           :seedDeck==='grammar'?ngFetch('ng-frontier',{deck:'grammar'})
-          :ngFetch('ng-frontier',{deck:'guided'})
+          :ngFetch('ng-frontier',{deck:'guided'},{noFallback:true,timeout:getPack()?8000:25000})
       ).catch(()=>({}))
+      // Any deck that came back empty-handed (dead wifi, timeout) falls to the pack.
+      if(!(def?.frontier?.length)&&!netOK())def=composeOfflineDeck()||def
       atomWRef.current=def?.atom_weights||{}
       dialRef.current=def?.guide_dial||{}
       setWhy((!unitId&&!seedDeck&&def?.why)?def.why:'')
@@ -4190,10 +4509,11 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
     setFlash(quality>=4?'pop':quality<=2?'shake':null)
     setTimeout(()=>setFlash(null),450)
     if(quality>=4)SFX.tap()
-    if(!isOnline)return
+    noteSeen(item,quality) // on-device ledger: lets offline sets rotate instead of repeat
+    // Offline reps are NOT dropped: ngFetch parks them in the on-device outbox.
     // Buffer, don't fire: the write path stays ONE, the network calls become few.
     ptMapRef.current[item.scaffold_id+'|'+item.stage]=item.pt
-    bufRef.current.push({scaffold_id:item.scaffold_id,stage:item.stage,quality,
+    bufRef.current.push({scaffold_id:item.scaffold_id,stage:item.stage,quality,at:new Date().toISOString(),
       mode:(atomType==='intro'||atomType==='flip'||atomType==='recog'||atomType==='speed'||atomType==='escuta_audio')?'flashcard':atomType==='constructor'?'write':atomType})
     bufSecsRef.current+=secs
     if(bufRef.current.length>=5)flush()
@@ -4267,6 +4587,8 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
     let guard=0
     while(flushingRef.current&&guard++<25)await new Promise(r=>setTimeout(r,120))
     await flush()
+    setSpeed(null)
+    refreshPack(true) // keep the offline pack in step with what was just learned
     SFX.complete();setStage('done')
   }
   const mmss=s=>`${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`
@@ -4277,7 +4599,7 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
   if(stage==='empty')return<div style={{padding:'120px 20px',textAlign:'center',animation:'up 0.3s ease'}}>
     <div style={{fontSize:40,marginBottom:12}}>🌴</div>
     <div style={{fontSize:16,fontWeight:700,color:TX,marginBottom:6}}>Nothing to train right now</div>
-    <div style={{fontSize:12,color:MU,lineHeight:1.7,marginBottom:20}}>The deck came back empty — that usually means you're offline or the bank is still planting. Try again in a moment.</div>
+    <div style={{fontSize:12,color:MU,lineHeight:1.7,marginBottom:20}}>{netOK()?'The deck came back empty — the bank may still be planting. Try again in a moment.':'You’re offline and this deck was never saved to this phone. The main session (Home → start) works offline once the app has been opened online.'}</div>
     <PBtn label="Try again" onClick={()=>{SFX.tap();start(seedUnit)}}/>
     <div style={{marginTop:10}}><GBtn label="Back to Home" onClick={onBack}/></div>
   </div>
@@ -4296,7 +4618,7 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
     const guided=!seedUnit&&!seedDeck
     const again=()=>{SFX.tap();setGains([]);bandRef.current={n:0,ok:0};start(seedUnit)}
     return<SessionSummary emoji='🏁' title='Set complete'
-      sub={`${stats.done} brick${stats.done!==1?'s':''} · ${em} min`}
+      sub={`${stats.done} brick${stats.done!==1?'s':''} · ${em} min${outboxReps()>0?' · saved on this phone, syncs when you’re online':''}`}
       chips={Object.values(byPhrase)} roadNext={guided?nextUnit:null}
       primary={onDone?{label:'Continue to the Scene →',onClick:onDone}
         :guided?{label:'Another set →',onClick:again}
@@ -4384,6 +4706,7 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
           // Trusted prior, not a rep: 30-day memory + controlled. No grinding what you own.
           SFX.tap()
           ngFetch('ng-memory',{action:'know',scaffold_id:item.scaffold_id,stage:item.stage}).catch(()=>{})
+          noteSeen(item,5)
           setQueue(prev=>prev.filter((x,xi)=>xi===qi||!(x.scaffold_id===item.scaffold_id&&x.stage===item.stage)))
           advance()
         }} style={{display:'block',margin:'10px auto 0',background:'none',border:'none',color:MU,fontSize:11.5,cursor:'pointer',fontFamily:FONT,textDecoration:'underline',textUnderlineOffset:3}}>I already know this — skip it</button>}
@@ -4428,13 +4751,13 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
         <div style={{textAlign:'center',marginBottom:16}}>
           <button onClick={async()=>{
             if(atom.plays>=2)return
-            if(atom.audio){const a=new Audio('data:audio/mp3;base64,'+atom.audio);a.play();setAtom(x=>({...x,plays:x.plays+1}));return}
+            if(atom.audio){const a=new Audio('data:audio/mp3;base64,'+atom.audio);a.play().catch(()=>speakLocal(item.pt));setAtom(x=>({...x,plays:x.plays+1}));return}
             if(atom.fetching)return
             setAtom(x=>({...x,fetching:true}))
             try{
-              const r=await ngFetch('ng-tts',{text:item.pt,voice:'echo'})
-              if(r?.audio){const a=new Audio('data:audio/mp3;base64,'+r.audio);a.play();setAtom(x=>({...x,audio:r.audio,fetching:false,plays:x.plays+1}))}
-              else setAtom(x=>({...x,fetching:false}))
+              const au=await ttsGet(item.pt)
+              if(au){const a=new Audio('data:audio/mp3;base64,'+au);a.play().catch(()=>speakLocal(item.pt));setAtom(x=>({...x,audio:au,fetching:false,plays:x.plays+1}))}
+              else{speakLocal(item.pt);setAtom(x=>({...x,fetching:false,plays:x.plays+1}))} // no network, no saved audio: the phone's own voice
             }catch(_){setAtom(x=>({...x,fetching:false}))}
           }} style={{width:76,height:76,borderRadius:38,background:atom.plays>=2?S2:`${BZ}18`,border:`2px solid ${atom.plays>=2?BD:BZ}`,color:atom.plays>=2?MU:BZ,fontSize:26,cursor:'pointer'}}>
             {atom.fetching?'…':'🔊'}
@@ -4698,9 +5021,17 @@ function NGHome({isOnline,go,active=true}){
   const[milestone,setMilestone]=useState(null)
   const[pendCount,setPendCount]=useState(0)
   const[plan,setPlan]=useState(null) // today's plan, from the same fetch the session will use
+  // Flight check: is a practice deck actually saved on this phone right now?
+  const[pack,setPack]=useState(()=>getPack())
+  useEffect(()=>{
+    const f=()=>setPack(getPack())
+    window.addEventListener('carioca-outbox',f)
+    return()=>window.removeEventListener('carioca-outbox',f)
+  },[])
 
   useEffect(()=>{
-    if(!active||!isOnline){setLoading(false);return}
+    if(!active){setLoading(false);return}
+    // Offline these reads answer from the phone's saved copies.
     setPlan(p=>p||(peekGuidedPrefetch()?{
       kept:peekGuidedPrefetch().kept_count||0,fresh:peekGuidedPrefetch().new_count||0,
       room:peekGuidedPrefetch().room?.title||null,next:peekGuidedPrefetch().next_unit?.title||null}:null))
@@ -4770,6 +5101,9 @@ function NGHome({isOnline,go,active=true}){
         {plan?.next&&<div style={{fontSize:12.5,color:MU,marginTop:6}}>Then the road continues into <b style={{color:TX,fontWeight:600}}>{plan.next}</b>.</div>}
         <button onClick={()=>{SFX.tap();go('ng-treino')}}
           style={{width:'100%',marginTop:16,padding:'17px',background:`linear-gradient(135deg,${AC},#e6a900)`,border:'none',borderRadius:16,cursor:'pointer',fontFamily:FONT,fontSize:17,fontWeight:900,color:'#14230e'}}>▶ Start</button>
+        <div style={{fontSize:11,color:pack?GR:MU,marginTop:10,textAlign:'center',opacity:0.9}}>
+          {pack?`✈ Offline ready · ${pack.items.length} bricks saved on this phone`:(isOnline?'Saving a deck to this phone for offline…':'No deck saved on this phone yet — needs one online visit')}
+        </div>
         {currentUnit&&<div style={{display:'flex',alignItems:'center',gap:10,marginTop:14}}>
           <div style={{flex:1,height:3,background:BD,borderRadius:3,overflow:'hidden'}}>
             <div style={{height:'100%',width:`${currentUnit.pct||0}%`,background:AC,borderRadius:3}}/>
@@ -5106,7 +5440,11 @@ export default function App(){
   const[studySeed,setStudySeed]=useState(null) // {deck:'unit',unit_id,title} from Learn
   const[aulaUnit,setAulaUnit]=useState(null)
   const[treinoSeedDeck,setTreinoSeedDeck]=useState(null)
-  const[isOnline,setIsOnline]=useState(navigator.onLine)
+  // "Online" means the server was actually reachable — navigator.onLine alone
+  // says yes on plane wifi with no internet behind it.
+  const[isOnline,setIsOnline]=useState(netOK())
+  const[pending,setPending]=useState(()=>outboxReps())
+  const[hasPack,setHasPack]=useState(()=>!!getPack())
   const[setupState,setSetupState]=useState(null) // null=checking, 'done'=skip wizard, else step
   // ALWAYS start at the picker on a fresh open — the stored choice is remembered
   // and shown as "current", but never auto-entered. Two reasons: switching modes
@@ -5135,12 +5473,35 @@ export default function App(){
   useEffect(()=>{const s=document.createElement('style');s.textContent=CSS;document.head.appendChild(s);return()=>document.head.removeChild(s)},[])
 
   useEffect(()=>{
-    const goOnline=()=>setIsOnline(true)
-    const goOffline=()=>setIsOnline(false)
+    const sync=()=>setIsOnline(netOK())
+    const goOnline=()=>{pingNet().then(()=>{sync();flushOutbox()})}
+    const box=()=>{setPending(outboxReps());setHasPack(!!getPack())}
+    const vis=()=>{if(!document.hidden){pingNet().then(()=>{sync();flushOutbox()})}}
     window.addEventListener('online',goOnline)
-    window.addEventListener('offline',goOffline)
-    return()=>{window.removeEventListener('online',goOnline);window.removeEventListener('offline',goOffline)}
+    window.addEventListener('offline',sync)
+    window.addEventListener('carioca-net',sync)
+    window.addEventListener('carioca-outbox',box)
+    document.addEventListener('visibilitychange',vis)
+    // Launch: find out the truth about the network fast, then land anything
+    // the phone has been holding since the last time it was offline.
+    pingNet().then(()=>{sync();flushOutbox()})
+    // While unreachable, knock every 20s; while holding reps, retry every 60s.
+    const t=setInterval(()=>{
+      if(NET.down&&navigator.onLine!==false)pingNet().then(sync)
+      else if(netOK()&&outboxAll().length)flushOutbox()
+    },20000)
+    try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist().catch(()=>{})}catch(_){}
+    return()=>{clearInterval(t);window.removeEventListener('online',goOnline);window.removeEventListener('offline',sync);window.removeEventListener('carioca-net',sync);window.removeEventListener('carioca-outbox',box);document.removeEventListener('visibilitychange',vis)}
   },[])
+  // Offline pack: refreshed on entry and every 5 minutes while online, so
+  // whenever the signal dies the phone already holds a recent deck.
+  useEffect(()=>{
+    if(!isOnline||!lang)return
+    setHasPack(!!getPack())
+    refreshPack()
+    const t=setInterval(()=>refreshPack(),5*60*1000)
+    return()=>clearInterval(t)
+  },[isOnline,lang])
 
   // LANGUAGE GATE — nothing loads until we know which bank we're in.
   if(!lang||picking){
@@ -5201,6 +5562,12 @@ export default function App(){
       startAula={u=>{setAulaUnit(u);setNgScreen('ng-aula')}}/>}
     <div style={{display:ngScreen==='ng-say-it'?'block':'none'}}><NGSayIt isOnline={isOnline} onBack={()=>setNgScreen('ng-home')}/></div>
     </ErrorBoundary>
+    {/* Connection truth, always visible when it matters: offline, or reps waiting to sync. */}
+    {(!isOnline||pending>0)&&<div style={{position:'fixed',bottom:74,left:'50%',transform:'translateX(-50%)',zIndex:150,background:S,border:`1px solid ${!isOnline?GD+'66':BD}`,borderRadius:20,padding:'5px 12px',fontSize:10.5,color:MU,whiteSpace:'nowrap',maxWidth:'94vw',overflow:'hidden',textOverflow:'ellipsis',pointerEvents:'none'}}>
+      {!isOnline
+        ?<><b style={{color:GD}}>Offline</b>{hasPack?' · practice works':' · no saved deck on this phone yet'}{pending>0?` · ${pending} rep${pending!==1?'s':''} saved here`:''}</>
+        :<>Syncing {pending} saved rep{pending!==1?'s':''}…</>}
+    </div>}
     {/* Locked-mode notice — says why, never leaves you guessing. */}
     {lockNote&&<div style={{position:'fixed',bottom:96,left:'50%',transform:'translateX(-50%)',zIndex:120,background:S,border:`1px solid ${BD}`,borderRadius:20,padding:'9px 16px',fontSize:12,color:MU,whiteSpace:'nowrap',animation:'up 0.2s ease',maxWidth:'92vw',overflow:'hidden',textOverflow:'ellipsis'}}>
       <b style={{color:TX}}>{lockNote}</b> speaks Portuguese only — not converted yet.

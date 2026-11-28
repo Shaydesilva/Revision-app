@@ -205,7 +205,7 @@ Return JSON only.`},
       await sb.from('ng_learner_profile').update({
         struggle_patterns:{by_scaffold:byScaffold,total:(existingStruggles.total||0)+dontKnowEvents.length},
         priority_boosts:currentBoosts
-      }).eq('user_id',UID).catch(e=>console.log('Struggle update:',e.message))
+      }).eq('user_id',UID).then(({error})=>{if(error)console.log('Struggle update:',error.message)},e=>console.log('Struggle update:',e&&e.message)) // builders have no .catch — .then(ok,err) only
     }
 
     // ── Handle review outcomes ────────────────────────────────────────
@@ -281,7 +281,7 @@ Return JSON only.`},
       if(totalControlled===1)milestones.push({user_id:UID,milestone_type:'first_stage_acquired',milestone_data:{stage:newlyAcquired[0]},seen:false})
       if(totalControlled===10)milestones.push({user_id:UID,milestone_type:'ten_stages_controlled',milestone_data:{count:10},seen:false})
       if(totalControlled===25)milestones.push({user_id:UID,milestone_type:'twenty_five_stages',milestone_data:{count:25},seen:false})
-      if(milestones.length)await sb.from('ng_milestones').insert(milestones).catch(()=>{})
+      if(milestones.length)await sb.from('ng_milestones').insert(milestones).then(()=>{},()=>{})
     }
 
     // ── Self-extend for final stage acquisitions ──────────────────────

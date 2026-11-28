@@ -230,7 +230,7 @@ ${prevIntelSummary||'This is the first intelligence session'}
         await sb.from('ng_learner_profile').update({
           last_intelligence_insights:insights,
           luna_notes:insights
-        }).eq('user_id',UID).catch(()=>{})
+        }).eq('user_id',UID).then(()=>{},()=>{})
       }
     }
 
