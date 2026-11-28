@@ -23,3 +23,5 @@
 - Open in Safari on iPhone
 - Tap Share → Add to Home Screen
 - App opens fullscreen, no browser UI
+
+<!-- deploy probe: August code, untouched -->

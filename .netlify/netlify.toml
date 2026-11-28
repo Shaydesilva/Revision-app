@@ -1,0 +1,45 @@
+redirectsOrigin = "config"
+plugins = []
+functionsDirectory = "/home/user/Revision-app/functions"
+functionsDirectoryOrigin = "config"
+headers = []
+
+[functions]
+
+[functions.ng-heartbeat]
+schedule = "*/20 * * * *"
+
+[functions."*"]
+
+[build]
+publish = "/home/user/Revision-app/dist"
+publishOrigin = "config"
+commandOrigin = "config"
+command = "npm run build"
+functions = "/home/user/Revision-app/functions"
+
+[build.environment]
+
+[build.processing]
+
+[build.processing.css]
+
+[build.processing.html]
+
+[build.processing.images]
+
+[build.processing.js]
+
+[build.services]
+
+[[redirects]]
+from = "/*"
+to = "/index.html"
+status = 200.0
+force = false
+
+[redirects.query]
+
+[redirects.conditions]
+
+[redirects.headers]
