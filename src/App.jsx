@@ -1048,6 +1048,12 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
   const loadFrontier=async(deck,category,unitId,scope)=>{
     setLoading(true)
     try{
+      await KV.ready
+      // OFFLINE: every deck is built on the phone from the saved phrase bank.
+      if(!netOK()){
+        const off=offlineDeckFor({deck,category,unit_id:unitId})
+        if(off&&off.length){setFrontier(off);setLoading(false);return}
+      }
       const data=await ngFetch('ng-frontier',deck&&deck!=='focus'&&deck!=='due'?{deck,category,unit_id:unitId,scope}:{})
       if(data.error)throw new Error(data.error)
       const reviewCards=(data.review||[]).map(r=>({...r,isReview:true}))
@@ -1069,11 +1075,8 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
     }catch(e){
       console.warn('Frontier load failed:',e)
       // Offline and this deck was never saved: serve from the on-device pack.
-      const off=composeOfflineDeck()
-      if(off){
-        const due=off.frontier.filter(x=>x.isReview)
-        setFrontier(deck==='due'&&due.length?due:off.frontier)
-      }
+      const off=offlineDeckFor({deck,category,unit_id:unitId})||(composeOfflineDeck()||{}).frontier
+      if(off&&off.length)setFrontier(off)
     }
     setLoading(false)
   }
@@ -2593,12 +2596,60 @@ const plantPaisa=async()=>{
 //     refreshed whenever we're online, and sets are composed from it on-device.
 // navigator.onLine lies on plane/hotel wifi, so real reachability (NET.down) is
 // learned from actual request failures and repaired by a ping.
-const BUILD_LABEL='build 28 Nov · B · offline-ready' // shown on the mode picker: proof of which version is on the phone
+const BUILD_LABEL='build 28 Nov · C · flight kit' // shown on the mode picker: proof of which version is on the phone
 const LS={
   get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(_){return d}},
   set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(_){return false}},
   del(k){try{localStorage.removeItem(k)}catch(_){}}
 }
+// Big data (deck, bank, saved reads) lives in IndexedDB — localStorage's ~2.5MB
+// ceiling fails SILENTLY on iOS, which is exactly how a "saved" deck goes missing.
+// Everything is mirrored in memory so reads stay synchronous; KV.ready resolves
+// once the phone's copy has been loaded. localStorage keeps only the tiny outbox.
+const KV=(()=>{
+  const mem={};let db=null
+  const BIG=k=>/^(cc:|carioca_pack:|carioca_seen:|carioca_bank:)/.test(k)
+  const open=()=>new Promise(res=>{
+    let done=false;const fin=v=>{if(!done){done=true;res(v)}}
+    setTimeout(()=>fin(null),2500) // some iOS versions hang on first open — never block the app on it
+    try{
+      const rq=indexedDB.open('carioca-kv',1)
+      rq.onupgradeneeded=()=>{try{rq.result.createObjectStore('kv')}catch(_){}}
+      rq.onsuccess=()=>fin(rq.result);rq.onerror=()=>fin(null);rq.onblocked=()=>fin(null)
+    }catch(_){fin(null)}
+  })
+  const loadAll=d=>new Promise(res=>{
+    const out={}
+    try{
+      const cur=d.transaction('kv','readonly').objectStore('kv').openCursor()
+      cur.onsuccess=e=>{const c=e.target.result;if(c){out[c.key]=c.value;c.continue()}else res(out)}
+      cur.onerror=()=>res(out)
+    }catch(_){res(out)}
+  })
+  const put=(k,v)=>{try{db.transaction('kv','readwrite').objectStore('kv').put(v,k)}catch(_){}}
+  const ready=(async()=>{
+    const legacy=[]
+    try{for(const k of Object.keys(localStorage))if(BIG(k)){try{mem[k]=JSON.parse(localStorage.getItem(k));legacy.push(k)}catch(_){}}}catch(_){}
+    try{
+      if(typeof indexedDB!=='undefined'){
+        db=await open()
+        if(db){
+          const stored=await loadAll(db)
+          for(const k of legacy)if(!(k in stored))put(k,mem[k]) // carry an older build's data over
+          Object.assign(mem,stored)
+          try{for(const k of legacy)localStorage.removeItem(k)}catch(_){}
+        }
+      }
+    }catch(_){}
+    return true
+  })()
+  return{
+    ready,
+    get(k,d){return k in mem&&mem[k]!=null?mem[k]:d},
+    set(k,v){mem[k]=v;if(db)put(k,v);else{try{localStorage.setItem(k,JSON.stringify(v))}catch(_){}}return true},
+    del(k){delete mem[k];if(db){try{db.transaction('kv','readwrite').objectStore('kv').delete(k)}catch(_){}}else{try{localStorage.removeItem(k)}catch(_){}}}
+  }
+})()
 const NET={down:false,pinging:false}
 const emit=n=>{try{window.dispatchEvent(new Event(n))}catch(_){}}
 const setNetDown=v=>{if(NET.down===v)return;NET.down=v;emit('carioca-net');if(!v)setTimeout(()=>{flushOutbox()},50)}
@@ -2726,18 +2777,8 @@ const cacheKey=(fn,payload)=>{
   const keys=Object.keys(payload).filter(k=>payload[k]!==undefined&&payload[k]!==null).sort()
   return'cc:'+fn+':'+keys.map(k=>k+'='+JSON.stringify(payload[k])).join('&')
 }
-const cachePut=(key,d)=>{
-  try{
-    const s=JSON.stringify({t:Date.now(),d})
-    if(s.length>700000)return
-    try{localStorage.setItem(key,s)}catch(_){
-      // Storage full: drop the read cache (never the outbox or the pack) and retry once.
-      for(const k of Object.keys(localStorage))if(k.startsWith('cc:'))localStorage.removeItem(k)
-      try{localStorage.setItem(key,s)}catch(__){}
-    }
-  }catch(_){}
-}
-const cacheGet=key=>{const c=LS.get(key,null);return c&&c.d?{...c.d,_cached:true,_cachedAt:c.t}:null}
+const cachePut=(key,d)=>{KV.set(key,{t:Date.now(),d})}
+const cacheGet=key=>{const c=KV.get(key,null);return c&&c.d?{...c.d,_cached:true,_cachedAt:c.t}:null}
 
 // Typed answers graded on the phone when the AI grader can't be reached:
 // strict string comparison against the target — honest, never generous.
@@ -2758,6 +2799,7 @@ const localEval=(target,answer)=>{
   return{...base,quality:2,feedback:'Offline check: not a match. The AI grader needs a connection to judge other valid phrasings.'}
 }
 const ngFetch=async(fn,body={},opts={})=>{
+  await KV.ready
   const payload={lang:curLang(),...body}
   const queueable=QUEUEABLE(fn,payload)
   const cacheable=CACHEABLE(fn,payload)
@@ -2771,7 +2813,7 @@ const ngFetch=async(fn,body={},opts={})=>{
     // Nothing saved to fall back on and the radio is on — make the real attempt.
   }
   try{
-    const hasCache=fallback&&!!LS.get(key,null)
+    const hasCache=fallback&&!!KV.get(key,null)
     const j=await rawPost(fn,payload,{timeout:opts.timeout||(hasCache?9000:45000),keepalive:!!opts.keepalive})
     if(cacheable&&j&&!j.error)cachePut(key,j)
     // Server reached but couldn't safely process (it wrote nothing): hold the batch.
@@ -2787,67 +2829,235 @@ const ngFetch=async(fn,body={},opts={})=>{
   }
 }
 
-// ── Offline pack: the on-device session deck ──────────────────────────
+// ── Offline pack + bank: the whole phrase bank lives on the phone ─────
+// pack  = the server's own session deck (due reviews + frontier, with rungs)
+// bank  = EVERY scaffold from the backup export, with the Learn units, so unit /
+//         grammar / Victor / category decks can all be built with no network.
 const packKey=()=>'carioca_pack:'+curLang()
 const seenKey=()=>'carioca_seen:'+curLang()
-const getPack=()=>{const p=LS.get(packKey(),null);return p&&Array.isArray(p.items)&&p.items.length?p:null}
+const bankKey=()=>'carioca_bank:'+curLang()
+const getPack=()=>{const p=KV.get(packKey(),null);return p&&Array.isArray(p.items)&&p.items.length?p:null}
+const buildBank=ex=>{
+  const prof=(Array.isArray(ex.profile)?ex.profile[0]:ex.profile)||{}
+  const controlled=new Set((Array.isArray(prof.controlled)?prof.controlled:[]).map(c=>c.scaffold_id+'|'+c.stage))
+  const cnt={};(ex.events||[]).forEach(e=>{const k=e.scaffold_id+'|'+e.stage;cnt[k]=(cnt[k]||0)+1})
+  const mem={};(ex.memory||[]).forEach(m=>{if(m.skill==='production')mem[m.scaffold_id+'|'+m.stage]=m})
+  const units=(ex.units||[]).map(u=>({unit_id:u.unit_id,title:u.title,scaffold_ids:Array.isArray(u.scaffold_ids)?u.scaffold_ids:[],sort_order:u.sort_order||0}))
+    .sort((a,b)=>a.sort_order-b.sort_order)
+  const road={};let pos=0
+  for(const u of units)for(const sid of u.scaffold_ids)if(!(sid in road))road[sid]=pos++
+  const items=[]
+  for(const sc of(ex.scaffolds||[])){
+    const stages=(Array.isArray(sc.stages)?sc.stages:[]).filter(s=>s&&s.pt)
+    if(!stages.length)continue
+    let st=stages.find(s=>!controlled.has(sc.id+'|'+s.stage)),owned=false
+    if(!st){st=stages[stages.length-1];owned=true}
+    const k=sc.id+'|'+st.stage,m=mem[k],pc=cnt[k]||0
+    const S=m?(m.stability||0):0
+    items.push({scaffold_id:sc.id,stage:st.stage,pt:st.pt,en:st.en||'',base:sc.base_portuguese,context:sc.context,category:sc.category,
+      source:sc.source,phase:sc.phase,isReview:false,practice_count:pc,rung:owned?2:(S>=7?3:S>=2?2:pc>0?1:0),owned,due:m&&m.next_due||null})
+  }
+  items.sort((a,b)=>(road[a.scaffold_id]??1e9)-(road[b.scaffold_id]??1e9))
+  return{t:Date.now(),items,units}
+}
 let PACK_BUSY=false
-const refreshPack=async(force)=>{
-  if(PACK_BUSY||!netOK())return
+// mode: undefined = light (session deck, max every 4 min) · 'force' · 'full' (also re-download the bank)
+const refreshPack=async(mode)=>{
+  if(PACK_BUSY||!netOK())return false
   // Never refresh over unsynced reps: the server doesn't know them yet, and the
   // on-device "seen" ledger is what keeps offline sets from repeating.
-  if(outboxAll().length)return
-  const cur=LS.get(packKey(),null)
-  if(!force&&cur&&Date.now()-(cur.t||0)<4*60000)return
-  PACK_BUSY=true
+  if(outboxAll().length)return false
   const lang=curLang()
+  const cur=KV.get('carioca_pack:'+lang,null)
+  if(!mode&&cur&&Date.now()-(cur.t||0)<4*60000)return true
+  PACK_BUSY=true
+  let ok=false
   try{
-    const d=await rawPost('ng-frontier',{lang,deck:'session'},{timeout:25000,quiet:true})
-    if(d&&Array.isArray(d.frontier)&&d.frontier.length&&!outboxAll().length){
-      const items=d.frontier.filter(x=>x&&x.scaffold_id&&x.pt).map(x=>({
-        scaffold_id:x.scaffold_id,stage:x.stage,pt:x.pt,en:x.en||'',base:x.base,context:x.context,category:x.category,
-        source:x.source,phase:x.phase,isReview:!!x.isReview,practice_count:x.practice_count||0,rung:Number.isInteger(x.rung)?x.rung:undefined}))
-      if(LS.set('carioca_pack:'+lang,{t:Date.now(),items,atom_weights:d.atom_weights||{}})){
-        LS.del('carioca_seen:'+lang)
-        emit('carioca-outbox')
-        warmAudio(items)
+    let bank=KV.get('carioca_bank:'+lang,null)
+    const wantBank=mode==='full'||!bank||Date.now()-(bank.t||0)>30*60000
+    const[d,ex]=await Promise.all([
+      rawPost('ng-frontier',{lang,deck:'session'},{timeout:25000,quiet:true}).catch(()=>null),
+      wantBank?(async()=>{
+        const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),30000)
+        try{const r=await fetch('/.netlify/functions/ng-export?lang='+lang,{signal:ac.signal,cache:'no-store'});if(!r.ok)return null;const j=await r.json();return j&&Array.isArray(j.scaffolds)?j:null}
+        catch(_){return null}finally{clearTimeout(tm)}
+      })():Promise.resolve(null)
+    ])
+    if(ex){const b=buildBank(ex);if(b.items.length){bank=b;KV.set('carioca_bank:'+lang,b)}}
+    const sess=(d&&Array.isArray(d.frontier)?d.frontier:[]).filter(x=>x&&x.scaffold_id&&x.pt).map(x=>({
+      scaffold_id:x.scaffold_id,stage:x.stage,pt:x.pt,en:x.en||'',base:x.base,context:x.context,category:x.category,
+      source:x.source,phase:x.phase,isReview:!!x.isReview,practice_count:x.practice_count||0,rung:Number.isInteger(x.rung)?x.rung:undefined}))
+    if((sess.length||bank)&&!outboxAll().length){
+      // If the session deck failed this time, keep the previous one rather than lose it.
+      const head=sess.length?sess:((cur&&cur.items)||[]).filter(x=>x._s)
+      const have=new Set(head.map(x=>x.scaffold_id+'|'+x.stage))
+      const tail=bank?bank.items.filter(x=>!have.has(x.scaffold_id+'|'+x.stage)):[]
+      const items=[...head.map(x=>({...x,_s:1})),...tail]
+      if(items.length){
+        KV.set('carioca_pack:'+lang,{t:Date.now(),items,units:bank?bank.units:(cur&&cur.units)||[],
+          atom_weights:(d&&d.atom_weights)||(cur&&cur.atom_weights)||{},n_session:head.length,n_bank:bank?bank.items.length:0})
+        KV.del('carioca_seen:'+lang)
+        ok=true
+        emit('carioca-outbox');emit('carioca-kit')
       }
     }
   }catch(_){}
   PACK_BUSY=false
+  return ok
 }
 // Every rep (online or not) is noted on the phone so offline sets rotate.
 const noteSeen=(item,quality)=>{
   if(!item||!item.scaffold_id)return
-  const seen=LS.get(seenKey(),{})
+  const seen={...KV.get(seenKey(),{})}
   const k=item.scaffold_id+'|'+item.stage
   const p=seen[k]||{n:0}
   seen[k]={n:p.n+1,q:quality,t:Date.now()}
-  LS.set(seenKey(),seen)
+  KV.set(seenKey(),seen)
 }
 const composeOfflineDeck=()=>{
   const pack=getPack()
   if(!pack)return null
-  const seen=LS.get(seenKey(),{})
+  const seen=KV.get(seenKey(),{})
+  const nowISO=new Date().toISOString()
   const kk=x=>x.scaffold_id+'|'+x.stage
   const st=x=>seen[kk(x)]
+  const isDue=x=>x.isReview||(!!x.due&&x.due<=nowISO&&!x.owned) // the clock keeps running at 35,000 ft
   const used=new Set(),q=[]
   const take=(arr,max,map)=>{let n=0;for(const x of arr){if(q.length>=16||n>=max)break;if(used.has(kk(x)))continue;used.add(kk(x));q.push(map?map(x):x);n++}}
   // 1. due reviews this phone hasn't served yet  2. misses made on this phone
   // 3. bricks in progress  4. a valve of brand-new ones — same shape as the online set.
-  take(pack.items.filter(x=>x.isReview&&!st(x)),10)
+  take(pack.items.filter(x=>isDue(x)&&!st(x)),10,x=>({...x,isReview:true}))
   take(pack.items.filter(x=>st(x)&&st(x).q<=2).sort((a,b)=>st(a).t-st(b).t),4,
     x=>({...x,isReview:false,practice_count:(x.practice_count||0)+st(x).n,rung:Math.max(0,(x.rung||1)-1)}))
-  take(pack.items.filter(x=>!x.isReview&&!st(x)&&(x.practice_count||0)>0),8)
-  take(pack.items.filter(x=>!x.isReview&&!st(x)&&!(x.practice_count>0)),6,x=>({...x,isNew:true}))
-  take(pack.items.filter(x=>!x.isReview&&!st(x)),16)
-  // Pack exhausted: rehearse what was met longest ago, one rung up if it went well.
+  take(pack.items.filter(x=>!x.owned&&!isDue(x)&&!st(x)&&(x.practice_count||0)>0),8)
+  take(pack.items.filter(x=>!x.owned&&!isDue(x)&&!st(x)&&!(x.practice_count>0)),6,x=>({...x,isNew:true}))
+  take(pack.items.filter(x=>!x.owned&&!st(x)),16)
+  // Everything fresh is used up: rehearse what was met longest ago (one rung up
+  // if it went well), then bricks already owned.
   take(pack.items.filter(x=>st(x)).sort((a,b)=>st(a).t-st(b).t),16,
     x=>({...x,isReview:false,practice_count:(x.practice_count||0)+st(x).n,rung:Math.min(3,(x.rung||0)+(st(x).q>=4?1:0))}))
+  take(pack.items.filter(x=>x.owned),16,x=>({...x,practice_count:Math.max(1,x.practice_count||0)}))
   if(!q.length)return null
-  const dial=(LS.get(cacheKey('ng-frontier',{lang:curLang(),deck:'guided'}),null)||{}).d?.guide_dial||{}
+  const dial=(KV.get(cacheKey('ng-frontier',{lang:curLang(),deck:'guided'}),null)||{}).d?.guide_dial||{}
   return{frontier:q,atom_weights:pack.atom_weights||{},guide_dial:dial,_offline:true,
     why:'Offline set — built on this phone. Every rep is saved here and syncs when you’re back online.'}
+}
+// Any named deck (unit / grammar / victor / category / due …) built on the phone.
+const offlineDeckFor=({deck,category,unit_id}={})=>{
+  const pack=getPack()
+  if(!pack)return null
+  const seen=KV.get(seenKey(),{})
+  const nowISO=new Date().toISOString()
+  const st=x=>seen[x.scaffold_id+'|'+x.stage]
+  let pool=null
+  if(deck==='unit'&&unit_id){
+    const u=(pack.units||[]).find(u=>u.unit_id===unit_id)
+    const ids=new Set(u?u.scaffold_ids:[])
+    pool=pack.items.filter(x=>ids.has(x.scaffold_id))
+  }else if(deck==='grammar')pool=pack.items.filter(x=>(x.context||'')==='grammar')
+  else if(deck==='victor')pool=pack.items.filter(x=>x.source==='victor')
+  else if(deck==='category'&&category)pool=pack.items.filter(x=>(x.category||'social_foundation')===category)
+  else if(deck==='due')pool=pack.items.filter(x=>x.isReview||(x.due&&x.due<=nowISO&&!x.owned)).map(x=>({...x,isReview:true}))
+  if(!pool||!pool.length){
+    if(deck==='unit'||deck==='grammar'||deck==='victor'||deck==='category')return null
+    const g=composeOfflineDeck();return g?g.frontier:null
+  }
+  // not-owned first, least-recently met on this phone first
+  const rank=x=>(x.owned?1e15:0)+(st(x)?st(x).t:0)
+  return[...pool].sort((a,b)=>rank(a)-rank(b)).slice(0,deck==='unit'?12:16)
+    .map(x=>st(x)?{...x,practice_count:(x.practice_count||0)+st(x).n}:x)
+}
+
+// ── Flight kit: one explicit, visible download of everything ──────────
+const KIT={busy:false,step:'',shell:false,audio:0,err:''}
+const checkShell=async()=>{
+  try{
+    if(typeof caches==='undefined')return false
+    const src=(document.querySelector('script[src*="/assets/"]')||{}).getAttribute?.('src')
+    const hasRoot=!!(await caches.match('/'))
+    const hasJs=src?!!(await caches.match(src)):true
+    KIT.shell=hasRoot&&hasJs
+  }catch(_){KIT.shell=false}
+  return KIT.shell
+}
+const countAudio=async()=>{
+  try{
+    if(typeof caches==='undefined')return 0
+    const keys=await(await caches.open(TTS_CACHE)).keys()
+    KIT.audio=keys.filter(r=>r.url.includes('/__tts/'+curLang()+'/')).length
+  }catch(_){}
+  return KIT.audio
+}
+const kitStatus=()=>{
+  const pack=getPack()
+  return{...KIT,bricks:pack?pack.items.length:0,units:pack?(pack.units||[]).length:0,
+    path:!!KV.get(cacheKey('ng-path',{lang:curLang(),action:'get'}),null),
+    t:pack?pack.t:0,pending:outboxReps()}
+}
+const downloadKit=async(full)=>{
+  if(KIT.busy)return
+  if(!netOK()){KIT.err='No connection — the kit can only be downloaded online.';emit('carioca-kit');return}
+  KIT.busy=true;KIT.err=''
+  const step=s=>{KIT.step=s;emit('carioca-kit')}
+  try{
+    step('Saving the app itself…')
+    try{
+      if('serviceWorker' in navigator){
+        const reg=await Promise.race([navigator.serviceWorker.ready,new Promise(r=>setTimeout(()=>r(null),8000))])
+        const src=(document.querySelector('script[src*="/assets/"]')||{}).getAttribute?.('src')
+        if(reg&&reg.active)reg.active.postMessage({type:'cache-urls',urls:['/',...(src?[src]:[])]})
+        // and directly from the page too — never rely on one mechanism
+        if(typeof caches!=='undefined'){
+          const c=await caches.open('carioca-v6')
+          if(src&&!(await caches.match(src))){const r=await fetch(src);if(r.ok)await c.put(src,r)}
+          if(!(await caches.match('/'))){const r=await fetch('/index.html?ping='+Date.now(),{cache:'no-store'});if(r.ok)await c.put('/',r)}
+        }
+      }
+    }catch(_){}
+    await checkShell()
+    if(outboxAll().length){step('Syncing saved reps first…');await flushOutbox()}
+    step('Saving your phrase bank…')
+    await refreshPack(full?'full':'force')
+    step('Saving Learn, Today and Study…')
+    await Promise.all([
+      ngFetch('ng-frontier',{}).catch(()=>{}),
+      ngFetch('ng-frontier',{deck:'guided'},{noFallback:true,timeout:20000}).catch(()=>{}),
+      ngFetch('ng-path',{action:'get'}).catch(()=>{}),
+      ngFetch('ng-today',{action:'get'}).catch(()=>{}),
+      ngFetch('ng-suggest',{action:'list'}).catch(()=>{})
+    ])
+    emit('carioca-kit')
+    const pack=getPack()
+    if(pack){step('Saving audio…');await warmAudio(pack.items)}
+    await countAudio()
+    if(!getPack())KIT.err='The phrase bank did not download — check the connection and tap again.'
+  }catch(e){KIT.err='Download hit a problem — tap to try again.'}
+  KIT.busy=false;KIT.step=''
+  emit('carioca-kit');emit('carioca-outbox')
+}
+
+// ── Version: never keep running a stale copy ──────────────────────────
+// iOS resumes a home-screen app from memory for days; a deploy would never land.
+const VERSION={stale:false}
+const checkVersion=async()=>{
+  try{
+    if(!netOK())return false
+    const cur=(document.querySelector('script[src*="/assets/"]')||{}).getAttribute?.('src')
+    if(!cur)return false
+    const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),7000)
+    const r=await fetch('/index.html?ping='+Date.now(),{cache:'no-store',signal:ac.signal});clearTimeout(tm)
+    if(!r.ok)return false
+    const m=(await r.text()).match(/src="(\/assets\/[^"]+\.js)"/)
+    VERSION.stale=!!(m&&m[1]!==cur)
+    if(VERSION.stale){VERSION.next=m[1];emit('carioca-version')}
+    return VERSION.stale
+  }catch(_){return false}
+}
+const reloadForUpdate=()=>{
+  // once per target version — a failed update must never become a reload loop
+  try{if(sessionStorage.getItem('carioca_upd')===VERSION.next)return false;sessionStorage.setItem('carioca_upd',VERSION.next||'1')}catch(_){}
+  try{location.reload()}catch(_){}
+  return true
 }
 
 // ── Voice ─────────────────────────────────────────────────────────────
@@ -2917,9 +3127,9 @@ const warmAudio=async items=>{
   try{
     const texts=[...new Set(items.map(x=>x.pt).filter(t=>t&&t.length<=120))]
     const todo=[]
-    for(const t of texts){if(todo.length>=50)break;if(!(await ttsLoad(t)))todo.push(t)}
+    for(const t of texts){if(todo.length>=140)break;if(!(await ttsLoad(t)))todo.push(t)}
     let i=0
-    const worker=async()=>{while(i<todo.length&&netOK()){const t=todo[i++];await ttsGet(t)}}
+    const worker=async()=>{while(i<todo.length&&netOK()){const t=todo[i++];if(await ttsGet(t)){KIT.audio++;if(KIT.audio%5===0)emit('carioca-kit')}}}
     await Promise.all([worker(),worker(),worker()])
   }catch(_){}
   WARMING=false
@@ -3196,6 +3406,7 @@ function NGLearn({isOnline,onBack,startUnit,startAula}){
       }
     }catch(e){
       setStatus('error')
+      if(e?.offline||!netOK()){setErrMsg('You’re offline and the Learn path isn’t saved on this phone. Practice still works: Home → Start. Download the Flight kit (Home) next time you’re online.');stopPoll();return}
       setErrMsg((e?.message||'fetch failed')+(/pattern|JSON|token/i.test(e?.message||'')?' — the function likely returned an error page (check Netlify logs / that ng-path.js is deployed).':''))
       stopPoll()
     }
@@ -3236,7 +3447,7 @@ function NGLearn({isOnline,onBack,startUnit,startAula}){
     </div>}
 
     {status==='error'&&<div style={{margin:'20px',background:`${RE}0d`,border:`1px solid ${RE}33`,borderRadius:14,padding:'14px 16px'}}>
-      <div style={{fontSize:13,fontWeight:700,color:RE,marginBottom:4}}>The path hit a power cut</div>
+      <div style={{fontSize:13,fontWeight:700,color:RE,marginBottom:4}}>{netOK()?'The path hit a power cut':'Learn path isn’t saved on this phone'}</div>
       <div style={{fontSize:12,color:TX,lineHeight:1.6,marginBottom:10}}>{errMsg}</div>
       <PBtn label="Try again" onClick={()=>{setStatus('loading');load()}}/>
     </div>}
@@ -4342,14 +4553,20 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
       let def=prefetched
       // OFFLINE: the set is composed on this phone from the saved pack — no
       // spinner waiting on a network that isn't there.
-      if(!def&&isGuided&&!netOK())def=composeOfflineDeck()
+      if(!def&&!netOK()){
+        if(isGuided)def=composeOfflineDeck()
+        else{const f=offlineDeckFor(unitId?{deck:'unit',unit_id:unitId}:{deck:'grammar'});if(f&&f.length)def={frontier:f,atom_weights:(getPack()||{}).atom_weights||{},_offline:true}}
+      }
       if(!def)def=await(
         unitId?ngFetch('ng-frontier',{deck:'unit',unit_id:unitId})
           :seedDeck==='grammar'?ngFetch('ng-frontier',{deck:'grammar'})
           :ngFetch('ng-frontier',{deck:'guided'},{noFallback:true,timeout:getPack()?8000:25000})
       ).catch(()=>({}))
       // Any deck that came back empty-handed (dead wifi, timeout) falls to the pack.
-      if(!(def?.frontier?.length))def=composeOfflineDeck()||def
+      if(!(def?.frontier?.length)){
+        const f=isGuided?null:offlineDeckFor(unitId?{deck:'unit',unit_id:unitId}:{deck:'grammar'})
+        def=(f&&f.length?{frontier:f,atom_weights:(getPack()||{}).atom_weights||{},_offline:true}:null)||composeOfflineDeck()||def
+      }
       atomWRef.current=def?.atom_weights||{}
       dialRef.current=def?.guide_dial||{}
       setWhy((!unitId&&!seedDeck&&def?.why)?def.why:'')
@@ -5053,11 +5270,12 @@ function NGHome({isOnline,go,active=true}){
   const[pendCount,setPendCount]=useState(0)
   const[plan,setPlan]=useState(null) // today's plan, from the same fetch the session will use
   // Flight check: is a practice deck actually saved on this phone right now?
-  const[pack,setPack]=useState(()=>getPack())
+  const[kit,setKit]=useState(()=>kitStatus())
   useEffect(()=>{
-    const f=()=>setPack(getPack())
-    window.addEventListener('carioca-outbox',f)
-    return()=>window.removeEventListener('carioca-outbox',f)
+    const f=()=>setKit(kitStatus())
+    window.addEventListener('carioca-outbox',f);window.addEventListener('carioca-kit',f)
+    checkShell().then(f);countAudio().then(f)
+    return()=>{window.removeEventListener('carioca-outbox',f);window.removeEventListener('carioca-kit',f)}
   },[])
 
   useEffect(()=>{
@@ -5136,9 +5354,6 @@ function NGHome({isOnline,go,active=true}){
         {plan?.next&&<div style={{fontSize:12.5,color:MU,marginTop:6}}>Then the road continues into <b style={{color:TX,fontWeight:600}}>{plan.next}</b>.</div>}
         <button onClick={()=>{SFX.tap();go('ng-treino')}}
           style={{width:'100%',marginTop:16,padding:'17px',background:`linear-gradient(135deg,${AC},#e6a900)`,border:'none',borderRadius:16,cursor:'pointer',fontFamily:FONT,fontSize:17,fontWeight:900,color:'#14230e'}}>▶ Start</button>
-        <div style={{fontSize:11,color:pack?GR:MU,marginTop:10,textAlign:'center',opacity:0.9}}>
-          {pack?`✈ Offline ready · ${pack.items.length} bricks saved on this phone`:(isOnline?'Saving a deck to this phone for offline…':'No deck saved on this phone yet — needs one online visit')}
-        </div>
         {currentUnit&&<div style={{display:'flex',alignItems:'center',gap:10,marginTop:14}}>
           <div style={{flex:1,height:3,background:BD,borderRadius:3,overflow:'hidden'}}>
             <div style={{height:'100%',width:`${currentUnit.pct||0}%`,background:AC,borderRadius:3}}/>
@@ -5147,6 +5362,30 @@ function NGHome({isOnline,go,active=true}){
         </div>}
       </div>
     </div>
+
+    {/* ═ FLIGHT KIT — is everything actually on this phone? Seen, not assumed. ═ */}
+    {(()=>{
+      const ready=kit.shell&&kit.bricks>0
+      const age=kit.t?Math.max(0,Math.round((Date.now()-kit.t)/60000)):null
+      const Tick=({ok,label})=><div style={{display:'flex',alignItems:'center',gap:7,fontSize:12,color:ok?TX:MU,padding:'3px 0'}}>
+        <span style={{width:16,textAlign:'center',color:ok?GR:MU,fontWeight:800}}>{ok?'✓':'○'}</span>{label}</div>
+      return<div style={{margin:'14px 20px 0',background:S,border:`1px solid ${ready?GR+'55':GD+'66'}`,borderRadius:18,padding:'14px 16px'}}>
+        <div style={{display:'flex',alignItems:'center',marginBottom:8}}>
+          <div style={{flex:1,fontSize:10,fontWeight:800,letterSpacing:2,textTransform:'uppercase',color:ready?GR:GD}}>✈ Flight kit · {kit.busy?'downloading':ready?'ready':'not ready'}</div>
+          <button disabled={kit.busy||!isOnline} onClick={()=>{SFX.tap();downloadKit(true)}}
+            style={{background:kit.busy||!isOnline?S2:`${AC}18`,border:`1px solid ${kit.busy||!isOnline?BD:AC+'66'}`,borderRadius:12,padding:'6px 12px',fontSize:11.5,fontWeight:700,color:kit.busy||!isOnline?MU:AC,cursor:'pointer',fontFamily:FONT}}>
+            {kit.busy?'Working…':isOnline?(ready?'Update':'Download'):'Offline'}</button>
+        </div>
+        <Tick ok={kit.shell} label="The app itself"/>
+        <Tick ok={kit.bricks>0} label={kit.bricks>0?`${kit.bricks} phrases · all decks`:'Phrase bank'}/>
+        <Tick ok={kit.path&&kit.units>0} label={kit.units>0?`Learn path · ${kit.units} worlds`:'Learn path'}/>
+        <Tick ok={kit.audio>0} label={kit.audio>0?`Audio · ${kit.audio} phrases (others use the phone's voice)`:'Audio'}/>
+        <div style={{fontSize:11,color:kit.err?RE:MU,marginTop:6,lineHeight:1.5}}>
+          {kit.err?kit.err:kit.busy?kit.step:ready?`Saved on this phone${age!==null?` ${age<1?'just now':age+' min ago'}`:''}. Practice works with no connection.${kit.pending>0?` ${kit.pending} reps waiting to sync.`:''}`
+            :isOnline?'Tap Download and keep the app open until all four are ticked.':'Needs one online visit to download.'}
+        </div>
+      </div>
+    })()}
 
     {/* Coach's note — the one voice allowed to speak unprompted */}
     {coachNote&&<div onClick={()=>go&&go('ng-today')} style={{margin:'14px 20px 0',background:`${AC}0d`,border:`1px solid ${AC}33`,borderRadius:16,padding:'14px 16px',cursor:'pointer'}}>
@@ -5481,6 +5720,9 @@ export default function App(){
   const[isOnline,setIsOnline]=useState(netOK())
   const[pending,setPending]=useState(()=>outboxReps())
   const[hasPack,setHasPack]=useState(()=>!!getPack())
+  const[hydrated,setHydrated]=useState(false) // the phone's saved data is loaded
+  const[stale,setStale]=useState(false)       // a newer version is deployed
+  useEffect(()=>{KV.ready.then(()=>{setHydrated(true);setHasPack(!!getPack())})},[])
   const[setupState,setSetupState]=useState(null) // null=checking, 'done'=skip wizard, else step
   // ALWAYS start at the picker on a fresh open — the stored choice is remembered
   // and shown as "current", but never auto-entered. Two reasons: switching modes
@@ -5533,12 +5775,29 @@ export default function App(){
   // whenever the signal dies the phone already holds a recent deck.
   useEffect(()=>{
     if(!isOnline||!lang)return
+    if(!hydrated)return
     setHasPack(!!getPack())
-    refreshPack()
+    // Entering online: download/refresh the whole flight kit, visibly (Home card).
+    const k=kitStatus()
+    if(!k.bricks||!k.shell||!k.path||Date.now()-(k.t||0)>10*60000)downloadKit(!k.units)
+    else refreshPack()
     const t=setInterval(()=>refreshPack(),5*60*1000)
     return()=>clearInterval(t)
-  },[isOnline,lang])
+  },[isOnline,lang,hydrated])
+  // Stale copy guard: on launch and every time the app comes back to the front,
+  // ask the site which version is live. On the picker (nothing in progress) just
+  // reload; anywhere else show a tap-to-update pill.
+  useEffect(()=>{
+    const onV=()=>setStale(true)
+    const chk=()=>{if(!document.hidden)checkVersion()}
+    window.addEventListener('carioca-version',onV)
+    document.addEventListener('visibilitychange',chk)
+    checkVersion()
+    return()=>{window.removeEventListener('carioca-version',onV);document.removeEventListener('visibilitychange',chk)}
+  },[])
+  useEffect(()=>{if(stale&&(!lang||picking))reloadForUpdate()},[stale,lang,picking])
 
+  if(!hydrated)return<div style={{background:BG,minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center'}}><Spinner size={22}/></div>
   // LANGUAGE GATE — nothing loads until we know which bank we're in.
   if(!lang||picking){
     return<div style={{background:`radial-gradient(1100px 520px at 50% -8%,rgba(255,213,46,0.05),transparent 60%),linear-gradient(#0a1a10,${BG})`,minHeight:'100vh',maxWidth:480,margin:'0 auto',fontFamily:FONT,color:TX}}>
@@ -5598,10 +5857,13 @@ export default function App(){
       startAula={u=>{setAulaUnit(u);setNgScreen('ng-aula')}}/>}
     <div style={{display:ngScreen==='ng-say-it'?'block':'none'}}><NGSayIt isOnline={isOnline} onBack={()=>setNgScreen('ng-home')}/></div>
     </ErrorBoundary>
+    {stale&&isOnline&&<button onClick={()=>{try{sessionStorage.removeItem('carioca_upd')}catch(_){}location.reload()}}
+      style={{position:'fixed',bottom:104,left:'50%',transform:'translateX(-50%)',zIndex:151,background:AC,border:'none',borderRadius:20,padding:'8px 16px',fontSize:12,fontWeight:800,color:'#14230e',cursor:'pointer',fontFamily:FONT,whiteSpace:'nowrap'}}>
+      New version ready — tap to update</button>}
     {/* Connection truth, always visible when it matters: offline, or reps waiting to sync. */}
     {(!isOnline||pending>0)&&<div style={{position:'fixed',bottom:74,left:'50%',transform:'translateX(-50%)',zIndex:150,background:S,border:`1px solid ${!isOnline?GD+'66':BD}`,borderRadius:20,padding:'5px 12px',fontSize:10.5,color:MU,whiteSpace:'nowrap',maxWidth:'94vw',overflow:'hidden',textOverflow:'ellipsis',pointerEvents:'none'}}>
       {!isOnline
-        ?<><b style={{color:GD}}>Offline</b>{hasPack?' · practice works':' · no saved deck on this phone yet'}{pending>0?` · ${pending} rep${pending!==1?'s':''} saved here`:''}</>
+        ?<><b style={{color:GD}}>Offline</b>{hasPack?' · practice works':' · no flight kit on this phone yet'}{pending>0?` · ${pending} rep${pending!==1?'s':''} saved here`:''}</>
         :<>Syncing {pending} saved rep{pending!==1?'s':''}…</>}
     </div>}
     {/* Locked-mode notice — says why, never leaves you guessing. */}
