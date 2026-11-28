@@ -87,6 +87,8 @@ self.addEventListener('fetch',e=>{
     e.respondWith(fetch(req).catch(()=>offlineJson()))
     return
   }
+  // Reachability ping from the app: straight to the network, never cached
+  if(url.searchParams.has('ping')){e.respondWith(fetch(req,{cache:'no-store'}));return}
   // Anything cross-origin: leave it to the browser
   if(url.origin!==self.location.origin)return
 

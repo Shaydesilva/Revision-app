@@ -971,6 +971,11 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
       ngFetch('ng-session-end',{mode:'flashcard',events:bufRef.current.splice(0,bufRef.current.length),duration_seconds:30},{keepalive:true}).catch(()=>{})
     }
   },[])
+  useEffect(()=>{
+    const onHide=()=>{if(document.hidden)flushStudy()}
+    document.addEventListener('visibilitychange',onHide)
+    return()=>document.removeEventListener('visibilitychange',onHide)
+  },[])
   const[activeDeck,setActiveDeck]=useState(null)
   const[allCats,setAllCats]=useState([])
   const[dueCount,setDueCount]=useState(0)
@@ -1164,7 +1169,7 @@ function NGFlashCards({isOnline,onBack,reviewItems=[],seed,clearSeed,goTreinoGra
     noteSeen(card,quality)
     bufRef.current.push({...event,at:new Date().toISOString()})
     setSummary(s=>({...s,events:newEvents.length}))
-    if(bufRef.current.length>=5)flushStudy()
+    if(bufRef.current.length>=5||!netOK())flushStudy()
 
     if(idx>=frontier.length-1){
       flushStudy();setDone(true);SFX.complete()
@@ -2588,6 +2593,7 @@ const plantPaisa=async()=>{
 //     refreshed whenever we're online, and sets are composed from it on-device.
 // navigator.onLine lies on plane/hotel wifi, so real reachability (NET.down) is
 // learned from actual request failures and repaired by a ping.
+const BUILD_LABEL='build 28 Nov · B · offline-ready' // shown on the mode picker: proof of which version is on the phone
 const LS={
   get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch(_){return d}},
   set(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(_){return false}},
@@ -2613,22 +2619,40 @@ const rawPost=async(fn,payload,{timeout=45000,keepalive=false,quiet=false}={})=>
     })
   }catch(_){
     if(tm)clearTimeout(tm)
-    // A long timeout alone isn't proof of no network (slow AI call) — ask the ping.
-    if(timedOut&&timeout>12000&&!quiet)pingNet();else setNetDown(true)
+    // One failed or slow call is NOT proof of no network (cold server, slow AI
+    // call, iOS dropping a request on resume). The ping is the only judge — it
+    // asks the CDN, not the database, so a slow backend never reads as "offline".
+    if(typeof navigator!=='undefined'&&navigator.onLine===false)setNetDown(true)
+    else if(!quiet)pingNet()
     throw new OfflineError()
   }
   if(tm)clearTimeout(tm)
-  if(r.status===503&&r.headers.get('X-Carioca-Offline')){setNetDown(true);throw new OfflineError()}
+  if(r.status===503&&r.headers.get('X-Carioca-Offline')){if(!quiet)pingNet();throw new OfflineError()}
   const j=await r.json()
-  if(j&&j.error==='offline'&&Object.keys(j).length===1){setNetDown(true);throw new OfflineError()} // older service worker's marker
-  setNetDown(false)
+  if(j&&j.error==='offline'&&Object.keys(j).length===1){if(!quiet)pingNet();throw new OfflineError()} // older service worker's marker
+  setNetDown(false) // a real answer from the server is proof of life
   return j
 }
-const pingNet=async()=>{
-  if(NET.pinging)return
-  NET.pinging=true
-  try{await rawPost('ng-setup',{lang:curLang(),action:'status'},{timeout:6000,quiet:true})}catch(_){}
-  NET.pinging=false
+// Reachability = can we fetch a tiny static file from the site itself, right now?
+let PING_P=null
+const pingNet=()=>{
+  if(PING_P)return PING_P
+  PING_P=(async()=>{
+    let up=false
+    if(typeof navigator==='undefined'||navigator.onLine!==false){
+      let tm=null
+      try{
+        const ac=new AbortController();tm=setTimeout(()=>ac.abort(),7000)
+        const r=await fetch('/sw.js?ping='+Date.now(),{cache:'no-store',signal:ac.signal})
+        up=!!(r&&r.ok&&!r.headers.get('X-Carioca-Offline'))
+      }catch(_){up=false}
+      if(tm)clearTimeout(tm)
+    }
+    setNetDown(!up)
+    PING_P=null
+    return up
+  })()
+  return PING_P
 }
 
 // ── Outbox: writes that must land eventually ──────────────────────────
@@ -2744,8 +2768,7 @@ const ngFetch=async(fn,body={},opts={})=>{
     if(fallback){const c=cacheGet(key);if(c)return c}
     if(fn==='ng-write-eval'&&payload.target_pt)return localEval(payload.target_pt,payload.user_answer)
     if(typeof navigator!=='undefined'&&navigator.onLine===false)throw new OfflineError()
-    // "down" but the radio is on — one short real attempt (also repairs NET.down).
-    opts={...opts,timeout:Math.min(opts.timeout||6000,6000)}
+    // Nothing saved to fall back on and the radio is on — make the real attempt.
   }
   try{
     const hasCache=fallback&&!!LS.get(key,null)
@@ -4264,6 +4287,12 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
     flushingRef.current=false
   }
   useEffect(()=>{
+    // iOS can kill a backgrounded web app without warning: land the buffer on hide.
+    const onHide=()=>{if(document.hidden)flush()}
+    document.addEventListener('visibilitychange',onHide)
+    return()=>document.removeEventListener('visibilitychange',onHide)
+  },[])
+  useEffect(()=>{
     // FLOW FIRST: no placement gate, no toll booth. The set starts on arrival.
     if(startedRef.current)return
     startedRef.current=true
@@ -4320,7 +4349,7 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
           :ngFetch('ng-frontier',{deck:'guided'},{noFallback:true,timeout:getPack()?8000:25000})
       ).catch(()=>({}))
       // Any deck that came back empty-handed (dead wifi, timeout) falls to the pack.
-      if(!(def?.frontier?.length)&&!netOK())def=composeOfflineDeck()||def
+      if(!(def?.frontier?.length))def=composeOfflineDeck()||def
       atomWRef.current=def?.atom_weights||{}
       dialRef.current=def?.guide_dial||{}
       setWhy((!unitId&&!seedDeck&&def?.why)?def.why:'')
@@ -4516,7 +4545,9 @@ function NGTreino({isOnline,onBack,seedUnit,seedDeck,onDone}){
     bufRef.current.push({scaffold_id:item.scaffold_id,stage:item.stage,quality,at:new Date().toISOString(),
       mode:(atomType==='intro'||atomType==='flip'||atomType==='recog'||atomType==='speed'||atomType==='escuta_audio')?'flashcard':atomType==='constructor'?'write':atomType})
     bufSecsRef.current+=secs
-    if(bufRef.current.length>=5)flush()
+    // Offline there is no network call to save — write each rep to the phone at
+    // once, so killing the app mid-set can't lose the last few.
+    if(bufRef.current.length>=5||!netOK())flush()
   }
 
   const advance=()=>{
@@ -5031,6 +5062,9 @@ function NGHome({isOnline,go,active=true}){
 
   useEffect(()=>{
     if(!active){setLoading(false);return}
+    // Home must never sit on a spinner because the server is slow: show the
+    // door after 2.5s regardless; numbers fill in when they arrive.
+    const openAnyway=setTimeout(()=>setLoading(false),2500)
     // Offline these reads answer from the phone's saved copies.
     setPlan(p=>p||(peekGuidedPrefetch()?{
       kept:peekGuidedPrefetch().kept_count||0,fresh:peekGuidedPrefetch().new_count||0,
@@ -5057,6 +5091,7 @@ function NGHome({isOnline,go,active=true}){
       .eq('user_id',uid())
       .eq('seen',false).order('created_at').limit(1)
       .then(({data})=>{if(data?.[0])setMilestone(data[0])})
+    return()=>clearTimeout(openAnyway)
   },[active,isOnline])
 
   const dismissMilestone=()=>{
@@ -5429,6 +5464,7 @@ function LangPicker({onPick,current}){
         {current===m.id&&<span style={{fontSize:12,color:m.accent,fontWeight:700}}>current</span>}
       </div>
     </button>)}
+    <div style={{fontSize:10.5,color:MU,opacity:0.6,textAlign:'center',marginTop:22}}>{BUILD_LABEL}</div>
   </div>
 }
 
@@ -5487,7 +5523,7 @@ export default function App(){
     pingNet().then(()=>{sync();flushOutbox()})
     // While unreachable, knock every 20s; while holding reps, retry every 60s.
     const t=setInterval(()=>{
-      if(NET.down&&navigator.onLine!==false)pingNet().then(sync)
+      if(NET.down)pingNet().then(sync)
       else if(netOK()&&outboxAll().length)flushOutbox()
     },20000)
     try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist().catch(()=>{})}catch(_){}
