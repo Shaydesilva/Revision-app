@@ -98,6 +98,14 @@ Hybrid machinery deleted (`ng-self-extend` KEPT — live ladder extension). Mont
   navigations are network-first with a 3.5s deadline; API failures are an honest 503.
 - supabase-js builders have NO `.catch` — `await sb.from(..).update(..).catch()` throws.
   Use `.then(ok,err)`. (This was 500-ing every batch containing an "I don't know".)
+- *Flight kit* (Home card): `downloadKit()` saves the app shell, the session deck PLUS
+  the whole bank from `ng-export` (`buildBank`), the Learn/Today/Study reads and up to
+  140 phrases of audio. Big data lives in IndexedDB via `KV` (memory-mirrored; the app
+  waits on `KV.ready`); localStorage holds only the outbox. `offlineDeckFor()` builds
+  unit / grammar / Victor / category / due decks on the phone.
+- *Stale-copy guard*: `checkVersion()` compares the live index.html's asset hash with the
+  running one on launch and on every foreground; reloads on the picker, pill elsewhere.
+  iOS resumes home-screen apps from memory for days — without this a deploy never lands.
 - E2E harness pattern: mock functions server + Playwright, `ctx.setOffline(true)` and a
   "hang" mode for dead wifi; assert outbox count == server-received count after reconnect.
 
